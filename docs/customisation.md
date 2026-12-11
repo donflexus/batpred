@@ -351,10 +351,6 @@ There are a number of configuration items in Home Assistant for Predbat to contr
 
 These are described in detail in [Car Charging](car-charging.md) and are listed here just for completeness:
 
-This fork retains Predbat's standard version/update entity for compatibility with the web editor and settings save/restore.
-To retain the fork's customisations when updating, set `predbat_repository: donflexus/batpred` in `apps.yaml` and select the `main` update option.
-Official release-tag updates install upstream code and do not retain these customisations.
-
 - **switch.predbat_car_energy_reported_load** - whether the car charger is inside the CT clamp (energy visible as house load)
 - **switch.predbat_car_charging_hold** - remove the historical car charging load from the house load
 - **input_number.predbat_car_charging_threshold** - power threshold above which Predbat assumes the car is being charged
@@ -1109,3 +1105,5 @@ These are described in detail in [Updating Predbat](install.md#predbat-built-in-
 - **switch.predbat_auto_update** - When On, Predbat will automatically update itself as new releases are published on GitHub.
 
 Advanced: the `predbat_repository` and `predbat_branch` settings in `apps.yaml` change where **main** is downloaded from and add branches to this drop-down, to test a fork or a branch. See [predbat_repository](apps-yaml.md#predbat_repository) and [predbat_branch](apps-yaml.md#predbat_branch). Versioned release options still use the official upstream repository.
+
+This fork: to keep its customisations when updating, set `predbat_repository: donflexus/batpred` in `apps.yaml`, select the **main** update option and keep **switch.predbat_auto_update** Off, because versioned releases and auto-updates install upstream code without these customisations.
