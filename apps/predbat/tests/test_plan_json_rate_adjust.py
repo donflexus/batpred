@@ -291,6 +291,15 @@ def run_test_plan_json_rate_adjust(my_predbat):
         print("ERROR: Expected car 0's export-cancelled charging in its own cell")
         failed = True
     my_predbat.car_cancelled_for_export = {}
+    my_predbat.car_charging_slots = [
+        [{"start": car_minute, "end": car_minute + 90, "kwh": 0.02, "average": 10.0, "octopus": True}]
+        for _ in range(2)
+    ]
+    _, raw_plan = my_predbat.publish_html_plan(pv_step, pv_step, load_step, load_step, my_predbat.end_record, publish=False)
+    row_total = round(sum(row.get("car_charging", 0) for row in raw_plan["rows"]), 2)
+    if raw_plan["totals"]["car_charging"] != row_total:
+        print("ERROR: The aggregate car total must use the same rounding as its plan rows, got {} vs {}".format(raw_plan["totals"]["car_charging"], row_total))
+        failed = True
     my_predbat.car_charging_slots[1] = []
     my_predbat.num_cars = saved_num_cars
 

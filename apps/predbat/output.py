@@ -1486,6 +1486,7 @@ class Output:
         load_total = 0
         xload_total = 0
         car_totals = [0.0 for _ in range(self.num_cars)]
+        car_total = 0.0
         raw_plan = {}
         raw_plan["rows"] = []
         scenario_sources = self.plan_scenario_sources() if show_scenarios else {}
@@ -2008,6 +2009,7 @@ class Output:
             car_charging_cancelled = 0.0
             if self.num_cars > 0:
                 car_charging_kwh = self.car_charge_slot_kwh(minute_start, minute_end)
+                car_total += car_charging_kwh
                 car_kwh_per_car = [self.car_charge_slot_kwh(minute_start, minute_end, car_n) for car_n in range(self.num_cars)]
                 car_cancelled_per_car = [self.car_charge_slot_kwh_cancelled(minute_start, minute_end, car_n) for car_n in range(self.num_cars)]
                 for car_n in range(self.num_cars):
@@ -2307,7 +2309,7 @@ class Output:
         if self.load_forecast:
             totals["extra_load"] = dp2(xload_total)
         if self.num_cars > 0:
-            totals["car_charging"] = dp2(sum(car_totals))
+            totals["car_charging"] = dp2(car_total)
             for car_n in range(self.num_cars):
                 totals["car_charging_{}".format(car_n)] = dp2(car_totals[car_n])
         totals["soc_percent"] = soc_percent_end

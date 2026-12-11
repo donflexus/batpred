@@ -10,12 +10,14 @@
 """Characterisation and unit tests for the plan_once()/execute_once() split of update_pred()."""
 
 import itertools
+import json
 from contextlib import ExitStack
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 from fetch import LoadSourceMissing
+from http_sync import HttpResponse
 
 # Gives each recompute of the fake calculate_plan a plan no earlier one had
 _plan_marker = itertools.count(1)
@@ -864,17 +866,38 @@ def test_plan_execute_split(my_predbat):
     try:
         _quiet_bookkeeping(my_predbat)
         now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
-        weather = [{"time": now + timedelta(hours=1), "temperature_2m": 2.0, "wind_speed_10m": 0.0, "shortwave_radiation": 0.0}]
+        weather = [{"time": now + timedelta(hours=hour), "temperature_2m": 2.0, "wind_speed_10m": 0.0, "shortwave_radiation": 0.0} for hour in (1, 2)]
+        weather_payload = {"hourly": {"time": [row["time"].replace(tzinfo=None).isoformat() for row in weather], **{key: [row[key] for row in weather] for key in ("temperature_2m", "wind_speed_10m", "shortwave_radiation")}}}
+        response = HttpResponse(200, {}, "https://api.open-meteo.com/v1/forecast", content=json.dumps(weather_payload).encode("utf-8"))
         forecast_args = {"ashp_forecast_enable": True, "ashp_forecast_latitude": 55.0, "ashp_forecast_longitude": 12.0, "ashp_forecast_hdd_slope_kwh_per_deg": 0.1}
         with ExitStack() as stack:
             stack.enter_context(patch.object(my_predbat, "ashp_forecast_last_updated", None))
             stack.enter_context(patch.object(my_predbat, "ashp_forecast_warned", False))
             stack.enter_context(patch.object(my_predbat, "get_arg", side_effect=lambda name, default=None, **kwargs: forecast_args.get(name, default)))
-            stack.enter_context(patch.object(my_predbat, "_fetch_ashp_weather_forecast", return_value=weather))
+            request = stack.enter_context(patch("predbat.http_get", return_value=response))
             publish = stack.enter_context(patch.object(my_predbat, "set_state_wrapper"))
             my_predbat.update_ashp_forecast_sensor()
             my_predbat.update_ashp_forecast_sensor()
             failed = _check(failed, publish.call_count == 1 and publish.call_args.kwargs["state"] == 1.0, "ASHP forecast publishes the predicted load and respects its refresh interval")
+            failed = _check(failed, request.call_count == 1 and request.call_args.kwargs["timeout"] == 30 and request.call_args.kwargs["params"]["timezone"] == "UTC", "ASHP weather uses the current HTTP helper with its configured timeout and UTC timestamps")
+            forecast_args["load_forecast"] = "sensor.ashp_load_forecast$results"
+            stack.enter_context(patch.object(my_predbat, "args", {"load_forecast": forecast_args["load_forecast"]}))
+            stack.enter_context(patch.object(my_predbat, "get_state_wrapper", return_value=publish.call_args.kwargs["attributes"]["results"]))
+            stack.enter_context(patch.object(my_predbat, "midnight_utc", now.replace(hour=0)))
+            stack.enter_context(patch.object(my_predbat, "forecast_days", 2))
+            forecast, sources = my_predbat.fetch_extra_load_forecast(now)
+            start = now.hour * 60
+            consumed_kwh = forecast.get(start + 60, 0) - forecast.get(start, 0)
+            failed = _check(failed, len(sources) == 1 and abs(consumed_kwh - 1.0) < 0.0001, "ASHP forecast is consumed as 1 kWh by the current extra-load forecast pipeline")
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(my_predbat, "ashp_forecast_last_updated", None))
+            stack.enter_context(patch.object(my_predbat, "get_arg", side_effect=lambda name, default=None, **kwargs: forecast_args.get(name, default)))
+            stack.enter_context(patch("predbat.http_get", return_value=HttpResponse(503, {}, response.url)))
+            publish = stack.enter_context(patch.object(my_predbat, "set_state_wrapper"))
+            log = stack.enter_context(patch.object(my_predbat, "log"))
+            my_predbat.update_ashp_forecast_sensor()
+            failed = _check(failed, not publish.called and my_predbat.ashp_forecast_last_updated is None and "HTTP 503" in log.call_args.args[0], "ASHP HTTP failures are logged without publishing or marking a successful refresh")
 
         failed += run_embedding_lifecycle_tests(my_predbat)
         _quiet_bookkeeping(my_predbat)

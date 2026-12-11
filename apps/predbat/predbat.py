@@ -26,7 +26,6 @@ import traceback
 import gc
 import random
 import time
-import requests
 import threading
 
 # Master version, must be updated for a release
@@ -53,6 +52,7 @@ import hass as hass
 import pytz
 import asyncio
 from download import predbat_update_move, predbat_update_download, check_install, read_deploy_git_version, is_valid_predbat_branch, parse_predbat_branch_option, DEFAULT_PREDBAT_REPOSITORY
+from http_sync import HttpError, http_get
 from const import MINUTE_WATT
 
 # Only do the self-install/self-update logic if we are NOT compiled.
@@ -313,8 +313,9 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
             "forecast_days": forecast_days + 1,
             "timezone": "UTC",
         }
-        response = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=http_timeout)
-        response.raise_for_status()
+        response = http_get("https://api.open-meteo.com/v1/forecast", params=params, timeout=http_timeout)
+        if not response.ok:
+            raise HttpError("Open-Meteo weather forecast returned HTTP {}".format(response.status_code))
         payload = response.json()
         hourly = payload.get("hourly", {})
         times = hourly.get("time", [])
