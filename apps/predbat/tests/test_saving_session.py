@@ -7,9 +7,11 @@
 # pylint: disable=consider-using-f-string
 # pylint: disable=line-too-long
 # pylint: disable=attribute-defined-outside-init
+import os
+import re
 import yaml
 import json
-from datetime import timedelta
+from datetime import timedelta, datetime
 from ha import run_async
 
 
@@ -41,9 +43,7 @@ next_joined_event_end: null
 next_joined_event_duration_in_minutes: null
 icon: mdi:leaf
 friendly_name: Octoplus Saving Session (A-4DD6C5EE)
-""".format(
-        date_last_year=date_last_year, date_yesterday=date_yesterday, date_today=date_today, date_before_yesterday=date_before_yesterday, tz_offset=tz_offset
-    )
+""".format(date_last_year=date_last_year, date_yesterday=date_yesterday, date_today=date_today, date_before_yesterday=date_before_yesterday, tz_offset=tz_offset)
 
     session_sensor = f"""
 state: '2025-01-23T12:10:11.108+{tz_offset}:00'
@@ -84,9 +84,7 @@ joined_events:
       rewarded_octopoints: null
       octopoints_per_kwh: 448
 friendly_name: Octoplus Saving Session Events (A-12345678)
-""".format(
-        date_last_year=date_last_year, date_yesterday=date_yesterday, date_today=date_today, tz_offset=tz_offset
-    )
+""".format(date_last_year=date_last_year, date_yesterday=date_yesterday, date_today=date_today, tz_offset=tz_offset)
     ha.dummy_items["binary_sensor.octopus_energy_a_12345678_octoplus_saving_sessions"] = yaml.safe_load(session_binary)
     ha.dummy_items["event.octopus_energy_a_12345678_octoplus_saving_session_event"] = yaml.safe_load(session_sensor)
     ha.dummy_items["sensor.octopus_free_session"] = {}
@@ -102,9 +100,9 @@ friendly_name: Octoplus Saving Session Events (A-12345678)
     ha.service_store_enable = False
 
     expected_saving = [
-        {"start": "{}T17:30:00+{}:00".format(date_yesterday, tz_offset), "end": "{}T18:30:00+{}:00".format(date_yesterday, tz_offset), "rate": 19.2, "state": False},
-        {"start": "{}T16:30:00+{}:00".format(date_today, tz_offset), "end": "{}T17:30:00+{}:00".format(date_today, tz_offset), "rate": 44.8, "state": False},
-        {"start": "{}T23:30:00+{}:00".format(date_before_yesterday, tz_offset), "end": "{}T10:30:00+{}:00".format(date_yesterday, tz_offset), "rate": 44.8, "state": False},
+        {"start": "{}T17:30:00+{}:00".format(date_yesterday, tz_offset), "end": "{}T18:30:00+{}:00".format(date_yesterday, tz_offset), "rate": 19.2, "state": False, "event_type": None},
+        {"start": "{}T16:30:00+{}:00".format(date_today, tz_offset), "end": "{}T17:30:00+{}:00".format(date_today, tz_offset), "rate": 44.8, "state": False, "event_type": None},
+        {"start": "{}T23:30:00+{}:00".format(date_before_yesterday, tz_offset), "end": "{}T10:30:00+{}:00".format(date_yesterday, tz_offset), "rate": 44.8, "state": False, "event_type": None},
     ]
 
     # Example format Sat 25/01
@@ -122,6 +120,27 @@ friendly_name: Octoplus Saving Session Events (A-12345678)
         failed = 1
     if octopus_free_slots:
         print("ERROR: Expecting no free slots")
+        failed = 1
+    # Every joined session is kept for the History view's billing comparison, last year's included, which the planner drops
+    if [event.get("id") for event in my_predbat.octopus_saving_joined_events] != [1327, 1334, 1335, 1336]:
+        print("ERROR: Expecting every joined session kept for History, got {}".format(my_predbat.octopus_saving_joined_events))
+        failed = 1
+    # An entity HA doesn't have for a moment (after a restart, before the integration loads) leaves the list as it was rather than emptying it
+    kept = ha.dummy_items.pop("event.octopus_energy_a_12345678_octoplus_saving_session_event")
+    my_predbat.fetch_octopus_sessions()
+    ha.dummy_items["event.octopus_energy_a_12345678_octoplus_saving_session_event"] = kept
+    if [event.get("id") for event in my_predbat.octopus_saving_joined_events] != [1327, 1334, 1335, 1336]:
+        print("ERROR: Expecting the joined sessions kept while the entity has no attributes, got {}".format(my_predbat.octopus_saving_joined_events))
+        failed = 1
+    # ... and handed to it priced as the planner prices them (here 10 Octopoints a penny)
+    billing_entity = "sensor." + my_predbat.prefix + "_billing"
+    my_predbat.dashboard_item(billing_entity, state=0.0, attributes={"slots": {"import": {"2026-11-09T17:00:00Z": {"kwh": 0.0, "cost": 0.0, "standing": 0.0, "buckets": {}}}}})
+    try:
+        history_sessions = (my_predbat.history_billing() or {}).get("saving_events")
+    finally:
+        my_predbat.dashboard_item(billing_entity, state=None, attributes={})
+    if [(event["id"], event["pence_per_kwh"]) for event in history_sessions or []] != [(1327, 57.6), (1334, 19.2), (1335, 44.8), (1336, 44.8)]:
+        print("ERROR: Expecting the History billing to carry the joined sessions at their p/kWh, got {}".format(history_sessions))
         failed = 1
 
     rate_import_replicated = {}
@@ -277,6 +296,62 @@ events:
 
     if not failed:
         print("PASS: code: null free-session event is accepted, same as one with a real code")
+    return failed
+
+
+def test_kraken_flextras_free_electricity(my_predbat):
+    """
+    EDF Flextras booked hours published by the Kraken component (events with +0000 offsets on a
+    free_electricity sensor wired to octopus_free_electricity) are priced at 0p by the same path
+    as Octopus free electricity sessions.
+    """
+    print("Test Kraken Flextras free hours reach the import rates at 0p")
+    from kraken import KrakenAPI
+    from utils import str2time
+
+    ha = my_predbat.ha_interface
+    failed = False
+    saved_args = {key: my_predbat.args[key] for key in ("octopus_free_session", "octopus_saving_session", "octopus_free_url", "octopus_free_electricity") if key in my_predbat.args}
+    for key in saved_args:
+        del my_predbat.args[key]
+
+    # 10:00-12:00 UK time today, booked as two back-to-back hours
+    today_local = my_predbat.midnight_utc.astimezone(my_predbat.local_tz).strftime("%Y-%m-%d")
+    screen = {
+        "components": [
+            {
+                "type": "BOOKED_HOURS_LIST",
+                "props": {"items": [{"rawTimeSlots": [{"date": today_local, "startTime": "10:00", "endTime": "11:00"}, {"date": today_local, "startTime": "11:00", "endTime": "12:00"}]}]},
+            }
+        ]
+    }
+    sessions = KrakenAPI.parse_flextras_booked_hours(screen)
+    entity = "sensor.predbat_kraken_a_test_free_electricity"
+    ha.dummy_items[entity] = {"events": [{"start": s["start"], "end": s["end"], "code": "flextras", "rate": 0} for s in sessions]}
+    my_predbat.args["octopus_free_electricity"] = entity
+
+    try:
+        octopus_free_slots, _ = my_predbat.fetch_octopus_sessions()
+        if octopus_free_slots != [{"start": sessions[0]["start"], "end": sessions[0]["end"], "rate": 0}]:
+            print("ERROR: Expected one free slot from {} got {}".format(sessions, octopus_free_slots))
+            failed = True
+
+        rate_import = {n: 20.0 for n in range(-24 * 60, 48 * 60)}
+        my_predbat.load_free_slot(octopus_free_slots, rate_import, export=False, rate_replicate={})
+        start_minutes = int((str2time(sessions[0]["start"]) - my_predbat.midnight_utc).total_seconds() / 60)
+        if rate_import[start_minutes] != 0 or rate_import[start_minutes + 119] != 0:
+            print("ERROR: Expected 0p across the booked hours, got {} / {}".format(rate_import[start_minutes], rate_import[start_minutes + 119]))
+            failed = True
+        if rate_import[start_minutes - 1] != 20.0 or rate_import[start_minutes + 120] != 20.0:
+            print("ERROR: Expected the normal rate either side of the booked hours")
+            failed = True
+    finally:
+        del my_predbat.args["octopus_free_electricity"]
+        del ha.dummy_items[entity]
+        my_predbat.args.update(saved_args)
+
+    if not failed:
+        print("PASS: Flextras booked hours priced at 0p")
     return failed
 
 
@@ -1035,6 +1110,11 @@ def test_saving_session_auto_join_toggle(my_predbat):
     tz_offset = int(my_predbat.midnight_utc.tzinfo.utcoffset(my_predbat.midnight_utc).total_seconds() / 3600)
     tz_offset = f"{tz_offset:02d}"
 
+    # Use a fixed time reference before event to allow testing of pre-event lead hours.
+    original_now_utc = my_predbat.now_utc
+    now = datetime.fromisoformat(f"{date_today}T15:45:00+{tz_offset}:00")
+    my_predbat.now_utc = now
+
     session_binary = f"""
 state: off
 current_joined_event_start: null
@@ -1094,7 +1174,7 @@ friendly_name: Octoplus Saving Session Events
     else:
         print("  PASS: Join skipped when octopus_saving_auto_join is False")
 
-    # Test 2: auto-join enabled -> join proceeds
+    # Test 2: auto-join enabled, lead-hours unset default -> join proceeds
     print("  Test 2: octopus_saving_auto_join=True allows the join")
     setup_items()
     my_predbat.expose_config("octopus_saving_auto_join", True, quiet=True)
@@ -1111,11 +1191,82 @@ friendly_name: Octoplus Saving Session Events
     else:
         print("  PASS: Join proceeds when octopus_saving_auto_join is True")
 
-    if not failed:
-        print("PASS: All auto-join toggle tests passed")
+    # Test 3: auto-join disabled, event within configured lead hours -> no join
+    print("  Test 3: octopus_saving_auto_join=False blocks the join despite time before event < octopus_saving_auto_join_lead_hours.")
+    setup_items()
+    my_predbat.expose_config("octopus_saving_auto_join", False, quiet=True)
+    my_predbat.expose_config("octopus_saving_auto_join_lead_hours", 3, quiet=True)
+    ha.service_store_enable = True
+    ha.service_store = []
+    my_predbat.fetch_octopus_sessions()
+    service_result = ha.get_service_store()
+    ha.service_store_enable = False
+
+    join_calls = [svc for svc in service_result if "join" in svc[0]]
+    if join_calls:
+        print(f"ERROR: Expected no join when auto-join disabled, got {join_calls}")
+        failed = True
+    else:
+        print("  PASS: Join skipped when octopus_saving_auto_join is False")
+
+    # Test 4: auto-join enabled, lead hours set to 0 (immediate) -> join proceeds
+    print("  Test 4: octopus_saving_auto_join=True with octopus_saving_auto_join_lead_hours=0 allows the join")
+    setup_items()
+    my_predbat.expose_config("octopus_saving_auto_join", True, quiet=True)
+    my_predbat.expose_config("octopus_saving_auto_join_lead_hours", 0, quiet=True)
+    ha.service_store_enable = True
+    ha.service_store = []
+    my_predbat.fetch_octopus_sessions()
+    service_result = ha.get_service_store()
+    ha.service_store_enable = False
+
+    join_calls = [svc for svc in service_result if "join" in svc[0]]
+    if len(join_calls) != 1:
+        print(f"ERROR: Expected 1 join when immediate auto-join enabled, got {len(join_calls)}: {service_result}")
+        failed = True
+    else:
+        print("  PASS: Join proceeds when octopus_saving_auto_join is True")
+
+    # Test 5: auto-join enabled, event outside configured lead hours -> no join
+    print("  Test 5: octopus_saving_auto_join=True with time before event > octopus_saving_auto_join_lead_hours skips the join")
+    setup_items()
+    my_predbat.expose_config("octopus_saving_auto_join", True, quiet=True)
+    my_predbat.expose_config("octopus_saving_auto_join_lead_hours", 2, quiet=True)
+    ha.service_store_enable = True
+    ha.service_store = []
+    my_predbat.fetch_octopus_sessions()
+    service_result = ha.get_service_store()
+    ha.service_store_enable = False
+
+    join_calls = [svc for svc in service_result if "join" in svc[0]]
+    if join_calls:
+        print(f"ERROR: Expected no join when auto-join enabled time before event > octopus_saving_auto_join_lead_hours, got {join_calls}")
+        failed = True
+    else:
+        print("  PASS: Join skipped when octopus_saving_auto_join is True and time before event > octopus_saving_auto_join_lead_hours")
+
+    # Test 6: auto-join enabled, event within configured lead hours  -> join proceeds
+    print("  Test 6: octopus_saving_auto_join=True with time before event < octopus_saving_auto_join_lead_hours allows the join")
+    setup_items()
+    my_predbat.expose_config("octopus_saving_auto_join", True, quiet=True)
+    my_predbat.expose_config("octopus_saving_auto_join_lead_hours", 3, quiet=True)
+    ha.service_store_enable = True
+    ha.service_store = []
+    my_predbat.fetch_octopus_sessions()
+    service_result = ha.get_service_store()
+    ha.service_store_enable = False
+
+    join_calls = [svc for svc in service_result if "join" in svc[0]]
+    if len(join_calls) != 1:
+        print(f"ERROR: Expected 1 join when immediate auto-join enabled and time before event < octopus_saving_auto_join_lead_hours, got {len(join_calls)}: {service_result}")
+        failed = True
+    else:
+        print("  PASS: Join proceeds when octopus_saving_auto_join is True and time before event < octopus_saving_auto_join_lead_hours")
 
     # Restore default state so we do not leak it to other tests
     my_predbat.expose_config("octopus_saving_auto_join", True, quiet=True)
+    my_predbat.expose_config("octopus_saving_auto_join_lead_hours", 0, quiet=True)
+    my_predbat.now_utc = original_now_utc
     my_predbat.octopus_last_joined_try = None
 
     return failed
@@ -1394,6 +1545,100 @@ def test_saving_session_entity_regex_power_rename(my_predbat):
     return failed
 
 
+def test_templates_ship_octopus_free_session(my_predbat):
+    """
+    Test that every apps.yaml template that ships an octopus_saving_session entry also ships an
+    octopus_free_session entry, and that the shipped pattern picks up a free-session event entity.
+    Without it Octopus free electricity / Power Up events never get their 0p rate in the plan.
+    Covers GitHub issue #5912 (the Tesla templates had the saving-session block but not this one).
+    """
+    print("Test apps.yaml templates ship octopus_free_session alongside octopus_saving_session (issue #5912)")
+    failed = False
+
+    templates_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "templates")
+    saving_line = re.compile(r"^\s+octopus_saving_session:", re.MULTILINE)
+    free_line = re.compile(r"^\s+octopus_free_session:\s*'([^']*)'", re.MULTILINE)
+    free_entities = ["event.octopus_energy_a4dd6c5ee_octoplus_free_electricity_session_events", "event.octopus_energy_a4dd6c5ee_octoplus_power_up_events"]
+    power_down_entity = "event.octopus_energy_a4dd6c5ee_octoplus_power_down_events"
+
+    checked = 0
+    for name in sorted(os.listdir(templates_dir)):
+        if not name.endswith(".yaml"):
+            continue
+        with open(os.path.join(templates_dir, name), encoding="utf-8") as handle:
+            text = handle.read()
+        if not saving_line.search(text):
+            continue
+        checked += 1
+        match = free_line.search(text)
+        if not match:
+            print(f"ERROR: {name} ships octopus_saving_session but not octopus_free_session")
+            failed = True
+            continue
+        pattern = match.group(1)
+        if not any(my_predbat.resolve_arg_re("octopus_free_session", pattern, [entity])[0] for entity in free_entities):
+            print(f"ERROR: {name} octopus_free_session pattern {pattern} matches no free-session event entity")
+            failed = True
+        if my_predbat.resolve_arg_re("octopus_free_session", pattern, [power_down_entity])[0]:
+            print(f"ERROR: {name} octopus_free_session pattern {pattern} cross-matches the Power Down entity")
+            failed = True
+
+    if checked < 10:
+        print(f"ERROR: expected the templates to be found and checked, only saw {checked}")
+        failed = True
+    elif not failed:
+        print(f"PASS: {checked} templates ship a working octopus_free_session alongside octopus_saving_session")
+
+    return failed
+
+
+def test_templates_do_not_watch_octopus_saving_session(my_predbat):
+    """
+    Test that no shipped template, the example apps.yaml or the watch list docs put octopus_saving_session or
+    car_charging_soc in watch_list.
+    Predbat reads both on every update cycle, so watching them only forces out-of-phase replans - and a car SoC
+    from a cloud integration changes while the car is out driving.
+    Covers GitHub issue #6106 (givenergy_ems.yaml shipped both entries live, every other template as a commented example).
+    """
+    print("Test apps.yaml templates and docs do not watch octopus_saving_session or car_charging_soc (issue #6106)")
+    failed = False
+
+    repo_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    templates_dir = os.path.join(repo_dir, "templates")
+    watch_entry = re.compile(r"^\s*(#\s*)?-\s*['\"]?(\{octopus_saving_session\}|\+\[car_charging_soc\])['\"]?(?:\s+#.*)?\s*$", re.MULTILINE)
+
+    # The check itself: finds live and commented watch_list entries, leaves the sensor regex and car config that Predbat does read
+    for sample, expected in [
+        ("  watch_list:\n    - '{octopus_saving_session}'\n", True),
+        ("  #  - '{octopus_saving_session}'\n", True),
+        ("  #  - '{octopus_saving_session}'  # example only\n", True),
+        ("  octopus_saving_session: 're:(event.octopus_energy_saving_session_events)'\n", False),
+        ("  watch_list:\n    - '+[car_charging_soc]'\n", True),
+        ('  #   - "+[car_charging_soc]"\n', True),
+        ("  car_charging_soc:\n    - 'sensor.myenergi_my_car_soc'\n", False),
+    ]:
+        if bool(watch_entry.search(sample)) != expected:
+            print(f"ERROR: watch entry pattern gave {not expected} for {sample!r}")
+            failed = True
+
+    paths = [os.path.join(templates_dir, name) for name in sorted(os.listdir(templates_dir)) if name.endswith(".yaml")]
+    paths += [os.path.join(repo_dir, "apps", "predbat", "config", "apps.yaml"), os.path.join(repo_dir, "docs", "apps-yaml.md")]
+    for path in paths:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        for match in watch_entry.finditer(text):
+            print(f"ERROR: {os.path.relpath(path, repo_dir)} lists {match.group(2)} in watch_list")
+            failed = True
+
+    if len(paths) < 12:
+        print(f"ERROR: expected the templates to be found and checked, only saw {len(paths)} files")
+        failed = True
+    elif not failed:
+        print(f"PASS: none of {len(paths)} files list octopus_saving_session or car_charging_soc in watch_list")
+
+    return failed
+
+
 def test_saving_session_zero_octopoints_joined_is_free_slot(my_predbat):
     """
     Test that the free/saving split is driven by eventType, not by the reward value.
@@ -1472,7 +1717,7 @@ friendly_name: Octoplus Saving Session Events
     octopus_free_slots, octopus_saving_slots = run(happy_hour + "\n" + turn_down_rewarded)
 
     expected_free = [{"start": "{}T11:00:00+{}:00".format(date_today, tz_offset), "end": "{}T12:00:00+{}:00".format(date_today, tz_offset), "rate": 0}]
-    expected_saving = [{"start": "{}T17:00:00+{}:00".format(date_today, tz_offset), "end": "{}T18:00:00+{}:00".format(date_today, tz_offset), "rate": 50.0, "state": False}]
+    expected_saving = [{"start": "{}T17:00:00+{}:00".format(date_today, tz_offset), "end": "{}T18:00:00+{}:00".format(date_today, tz_offset), "rate": 50.0, "state": False, "event_type": "TURN_DOWN"}]
     if json.dumps(octopus_free_slots) != json.dumps(expected_free):
         print("ERROR: Expecting free slots {} got {}".format(expected_free, octopus_free_slots))
         failed = 1
@@ -1512,10 +1757,51 @@ friendly_name: Octoplus Saving Session Events
     # Test 3: TURN_UP is a rewarded increase event, not free import
     print("  Test 3: TURN_UP is not free")
     turn_up = turn_down_rewarded.replace("event_type: TURN_DOWN", "event_type: TURN_UP")
-    octopus_free_slots, _ = run(turn_up)
+    octopus_free_slots, octopus_saving_slots = run(turn_up)
     if octopus_free_slots:
         print("ERROR: TURN_UP must not become a free slot, got {}".format(octopus_free_slots))
         failed = 1
+    expected_turn_up = [{"start": "{}T17:00:00+{}:00".format(date_today, tz_offset), "end": "{}T18:00:00+{}:00".format(date_today, tz_offset), "rate": 50.0, "state": False, "event_type": "TURN_UP"}]
+    if json.dumps(octopus_saving_slots) != json.dumps(expected_turn_up):
+        print("ERROR: Expecting TURN_UP saving slots {} got {}".format(expected_turn_up, octopus_saving_slots))
+        failed = 1
+
+    # Test 3b: a TURN_UP is priced the opposite way to a TURN_DOWN (#6470) - the reward comes off import
+    # (here taking it below zero, as the 50p reward is bigger than the 30p tariff) and off export, and
+    # load_scaling_saving (which assumes the household cuts usage) is not applied. A TURN_DOWN over the
+    # same hour, priced alongside it, still adds the reward and still applies the load scaling.
+    print("  Test 3b: TURN_UP subtracts the reward from import and export, TURN_DOWN adds it")
+    saved_scaling = (my_predbat.load_scaling_saving, my_predbat.load_scaling_dynamic)
+    try:
+        my_predbat.load_scaling_saving = 0.7
+        for event_type, sign, scaled in (("TURN_UP", -1, False), ("TURN_DOWN", 1, True)):
+            slots = [dict(expected_turn_up[0], event_type=event_type)]
+            import_rates = {n: 30.0 for n in range(-24 * 60, 48 * 60)}
+            export_rates = {n: 15.0 for n in range(-24 * 60, 48 * 60)}
+            my_predbat.load_scaling_dynamic = {}
+            import_replicated = {}
+            my_predbat.load_saving_slot(slots, import_rates, export=False, rate_replicate=import_replicated)
+            my_predbat.load_saving_slot(slots, export_rates, export=True, rate_replicate={})
+            session = [minute for minute in import_rates if import_rates[minute] != 30.0]
+            if len(session) != 60 or session != list(range(session[0], session[0] + 60)):
+                print("ERROR: {} - expecting one contiguous hour of changed import rates, got {} minutes".format(event_type, len(session)))
+                failed = 1
+                continue
+            minute = session[0]
+            if import_rates[minute] != 30.0 + sign * 50.0 or export_rates[minute] != 15.0 + sign * 50.0:
+                print("ERROR: {} - expecting import {} and export {}, got {} and {}".format(event_type, 30.0 + sign * 50.0, 15.0 + sign * 50.0, import_rates[minute], export_rates[minute]))
+                failed = 1
+            if [m for m in export_rates if export_rates[m] != 15.0] != session:
+                print("ERROR: {} - export rates changed outside the session hour".format(event_type))
+                failed = 1
+            if import_replicated.get(minute) != "saving":
+                print("ERROR: {} - expecting the session minutes to be tagged saving, got {}".format(event_type, import_replicated.get(minute)))
+                failed = 1
+            if (minute in my_predbat.load_scaling_dynamic) != scaled:
+                print("ERROR: {} - load_scaling_saving applied {} expected {}".format(event_type, minute in my_predbat.load_scaling_dynamic, scaled))
+                failed = 1
+    finally:
+        my_predbat.load_scaling_saving, my_predbat.load_scaling_dynamic = saved_scaling
 
     # Test 4: no eventType at all (older API, or a feed that does not carry it) - fall through to the
     # existing behaviour rather than guessing from the reward
