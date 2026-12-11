@@ -359,10 +359,14 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
 
         now_utc = datetime.now(timezone.utc)
         update_every = max(int(self.get_arg("ashp_forecast_update_every", 60, indirect=False)), 15)
-        if self.ashp_forecast_last_updated and (now_utc - self.ashp_forecast_last_updated).total_seconds() < (update_every * 60):
-            return
-
         entity_id = self.get_arg("ashp_forecast_entity_id", "sensor.ashp_load_forecast", indirect=False)
+        if self.ashp_forecast_last_updated and (now_utc - self.ashp_forecast_last_updated).total_seconds() < (update_every * 60):
+            # HA does not keep API-created sensors across its own restarts, so restore the last forecast if it went missing
+            if self.ashp_forecast_last_published and self.ashp_forecast_last_published[0] == entity_id and self.get_state_wrapper(entity_id) is None:
+                _, state, attributes = self.ashp_forecast_last_published
+                self.set_state_wrapper(entity_id, state=state, attributes=attributes)
+                self.log("ASHP forecast: {} was missing from Home Assistant, republished the last forecast".format(entity_id))
+            return
         latitude = self.get_arg("ashp_forecast_latitude", None, indirect=False)
         longitude = self.get_arg("ashp_forecast_longitude", None, indirect=False)
 
@@ -453,6 +457,7 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
             }
 
             self.set_state_wrapper(entity_id, state=round(next_hour_kwh, 4), attributes=attributes)
+            self.ashp_forecast_last_published = (entity_id, round(next_hour_kwh, 4), attributes)
             self.ashp_forecast_last_updated = now_utc
             self.ashp_forecast_warned = False
             self.log("ASHP forecast: Published {} hours to {} next hour {} kWh total {} kWh".format(len(external) - 1, entity_id, round(next_hour_kwh, 4), round(cumulative, 4)))
@@ -609,6 +614,7 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         self.forecast_days = 0
         self.forecast_minutes = 0
         self.ashp_forecast_last_updated = None
+        self.ashp_forecast_last_published = None
         self.ashp_forecast_warned = False
         self.soc_kw = 0
         self.soc_percent = 0

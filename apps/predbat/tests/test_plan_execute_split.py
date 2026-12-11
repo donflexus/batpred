@@ -872,14 +872,23 @@ def test_plan_execute_split(my_predbat):
         forecast_args = {"ashp_forecast_enable": True, "ashp_forecast_latitude": 55.0, "ashp_forecast_longitude": 12.0, "ashp_forecast_hdd_slope_kwh_per_deg": 0.1}
         with ExitStack() as stack:
             stack.enter_context(patch.object(my_predbat, "ashp_forecast_last_updated", None))
+            stack.enter_context(patch.object(my_predbat, "ashp_forecast_last_published", None))
             stack.enter_context(patch.object(my_predbat, "ashp_forecast_warned", False))
             stack.enter_context(patch.object(my_predbat, "get_arg", side_effect=lambda name, default=None, **kwargs: forecast_args.get(name, default)))
             request = stack.enter_context(patch("predbat.http_get", return_value=response))
             publish = stack.enter_context(patch.object(my_predbat, "set_state_wrapper"))
+            ha_state = stack.enter_context(patch.object(my_predbat, "get_state_wrapper", return_value=1.0))
             my_predbat.update_ashp_forecast_sensor()
             my_predbat.update_ashp_forecast_sensor()
             failed = _check(failed, publish.call_count == 1 and publish.call_args.kwargs["state"] == 1.0, "ASHP forecast publishes the predicted load and respects its refresh interval")
             failed = _check(failed, request.call_count == 1 and request.call_args.kwargs["timeout"] == 30 and request.call_args.kwargs["params"]["timezone"] == "UTC", "ASHP weather uses the current HTTP helper with its configured timeout and UTC timestamps")
+            ha_state.return_value = None
+            my_predbat.update_ashp_forecast_sensor()
+            failed = _check(
+                failed,
+                publish.call_count == 2 and request.call_count == 1 and publish.call_args.args[0] == "sensor.ashp_load_forecast" and publish.call_args.kwargs["state"] == 1.0 and "results" in publish.call_args.kwargs["attributes"],
+                "ASHP forecast is republished without a new weather request when Home Assistant lost the sensor (HA restart)",
+            )
             forecast_args["load_forecast"] = "sensor.ashp_load_forecast$results"
             stack.enter_context(patch.object(my_predbat, "args", {"load_forecast": forecast_args["load_forecast"]}))
             stack.enter_context(patch.object(my_predbat, "get_state_wrapper", return_value=publish.call_args.kwargs["attributes"]["results"]))
